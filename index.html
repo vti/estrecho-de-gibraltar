@@ -1,0 +1,1210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Interactive Navigation Map Tool</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <div class="toolbar">
+        <button id="resetState"><span data-i18n="button-reset"></span></button>
+        <a href="examples.html"><span data-i18n="link-examples"></span></a>
+    </div>
+
+    <div id="canvasWrap">
+      <canvas id="board"></canvas>
+    </div>
+
+    <div class="toolbar bottom">
+      <div id="coords"></div>
+      <div id="copyright">by <a href="mailto:viacheslav.t@gmail.com">vti</a></div>
+    </div>
+  </div>
+
+  <ul id="headingMenu" class="context-menu" role="menu" aria-label="Custom actions">
+      <li role="none"><input id="startLatInput" type="input" value=""></input></li>
+      <li role="none"><input id="startLonInput" type="input" value=""></input></li>
+      <li role="none"><input id="angleInput" type="input" value=""></input></li>
+      <li role="none"><input id="distanceInput" type="input" value=""></input></li>
+      <li role="none"><hr /></li>
+      <li role="none"><button type="button" role="menuitem" data-action="delete"><span data-i18n="context-menu-delete"></span></button></li>
+  </ul>
+
+  <ul id="circleMenu" class="context-menu" role="menu" aria-label="Custom actions">
+      <li role="none"><input id="circleLatInput" type="input" value=""></input></li>
+      <li role="none"><input id="circleLonInput" type="input" value=""></input></li>
+      <li role="none"><input id="radiusInput" type="input" value=""></input></li>
+      <li role="none"><hr /></li>
+      <li role="none"><button type="button" role="menuitem" data-action="delete"><span data-i18n="context-menu-delete"></span></button></li>
+  </ul>
+
+  <ul id="featureMenu" class="context-menu" role="menu" aria-label="Custom actions">
+      <li role="none"><button type="button" role="menuitem" data-action="heading"><span data-i18n="feature-heading"></span></button></li>
+      <li role="none"><button type="button" role="menuitem" data-action="circle"><span data-i18n="feature-circle"></span></button></li>
+  </ul>
+
+  <script type="module">
+      import applyTranslations from "./i18n.js";
+      import {
+        quantize,
+        toDeg,
+        toRad,
+        isOverDot,
+        isOverLine,
+        isOverCircle,
+        calculateEndPosAtAngle,
+        getLineAngle,
+        getAngleFromTop,
+        calculateDistance,
+        getSegmentIntersection,
+        getCircleSegmentIntersection,
+        findAllCrossings,
+        getQuadrant,
+        getTangentPointsFromPoint,
+      } from "./math.js";
+      import {getState, replaceState, resetState} from "./state.js";
+      import {packState, unpackState} from "./pack.js";
+      import {
+        ddmToDecimal,
+        toFiniteNumber,
+        formatAngle,
+        formatDistance,
+        formatDDM,
+        formatLat,
+        formatLon,
+        formatLatLon,
+        formatLatLonDecimal
+      } from "./format.js";
+
+      applyTranslations();
+
+      const canvasWrap = document.getElementById('canvasWrap');
+      const canvas = document.getElementById('board');
+      const ctx = canvas.getContext('2d');
+
+      const coords = document.getElementById('coords');
+
+      const resetStateButton = document.getElementById('resetState');
+
+      const headingMenu = document.getElementById("headingMenu");
+      const circleMenu = document.getElementById("circleMenu");
+      const featureMenu = document.getElementById("featureMenu");
+      let menu;
+      const menuData = {};
+      let activeEvent = null;
+      let activeTarget = null;
+
+      const view = { scale: 1, offsetX: 0, offsetY: 0 };
+      const MIN_SCALE = 1;
+      const MAX_SCALE = 8;
+
+      const BUTTON_LEFT = 0;
+      const BUTTON_MIDDLE = 1;
+      const BUTTON_RIGHT = 2;
+
+      const DOT_RADIUS = 5;
+
+      const MAP_BOUNDS = {
+          north: 36.403,  // top edge latitude
+          south: 35.605,  // bottom edge latitude
+          west: -6.4100,   // left edge longitude
+          east: -5.0923,   // right edge longitude
+      };
+
+      let currentDraftFeature = null;
+      let currentHoverFeature = null;
+
+      const places = [
+          {name: 'Punta Europa',   lat: 36.11000, lon: -5.34333},
+          {name: 'Algeciras',      lat: 36.13333, lon: -5.43333},
+          {name: 'Punta Carnero',  lat: 36.07333, lon: -5.42667},
+          {name: 'Isla de Tarifa', lat: 36.00000, lon: -5.60833},
+          {name: 'Punta Paloma',   lat: 36.06167, lon: -5.72000},
+          {name: 'Cabo Trafalgar', lat: 36.18333, lon: -6.03333},
+
+          {name: 'Punta Almina',   lat: 35.89833, lon: -5.27333},
+          {name: 'Ceuta',          lat: 35.88333, lon: -5.31667},
+          {name: 'Punta Cires',    lat: 35.91167, lon: -5.48167},
+          {name: 'Punta Alcázar',  lat: 35.86667, lon: -5.58333},
+          {name: 'Tangier',        lat: 35.78333, lon: -5.80000},
+          {name: 'Cabo Espartel',  lat: 35.78966, lon: -5.92383},
+      ];
+
+      let crossings = [];
+
+      const bgImage = new Image();
+      let bgLoaded = false;
+      bgImage.onload = () => {
+          bgLoaded = true;
+
+          // Has to be done here, since we need lat/lon ready
+          solveCrossings();
+          redraw();
+      };
+      bgImage.onerror = () => {
+          console.warn('Background image not loaded:', bgImage.src);
+      };
+      bgImage.src = './map.jpg';
+
+      const state = unpackState(getState());
+
+      function isPhone() {
+          const hasCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+          const hasTouch = navigator.maxTouchPoints > 0 || 'ontouchstart' in window;
+          const shortestSide = Math.min(window.screen.width, window.screen.height);
+
+          return (hasCoarsePointer || hasTouch) && shortestSide <= 768;
+      }
+
+      function getMapRect() {
+          if (!bgLoaded || bgImage.width === 0 || bgImage.height === 0) {
+              return { x: 0, y: 0, w: canvas.width || 1, h: canvas.height || 1 };
+          }
+
+          const isLandscape = window.matchMedia('(orientation: landscape)').matches;
+
+          const scale = Math.min(isLandscape ? canvas.height / bgImage.width : canvas.width / bgImage.width, isLandscape ? canvas.width / bgImage.height : canvas.height / bgImage.height);
+          const w = bgImage.width * scale;
+          const h = bgImage.height * scale;
+          return {
+              x: (canvas.width - w) / 2,
+              y: (canvas.height - h) / 2,
+              w,
+              h,
+          };
+      }
+
+      function drawBackground() {
+          if (!bgLoaded) return;
+          const r = getMapRect();
+          ctx.save();
+          //ctx.globalAlpha = 0.9;
+          ctx.drawImage(bgImage, r.x, r.y, r.w, r.h);
+          ctx.restore();
+      }
+
+      window.addEventListener('resize', () => {
+          resizeCanvas();
+          closeMenu();
+      });
+
+      window.addEventListener('orientationchange', () => {
+          resizeCanvas();
+          closeMenu();
+      });
+
+      resetStateButton.addEventListener("click", (event) => {
+          resetState(state);
+          replaceState(packState(state));
+
+          crossings.length = 0;
+          redraw();
+      });
+
+      canvas.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+      });
+
+      headingMenu.addEventListener("click", (event) => {
+          const btn = event.target.closest("[data-action]");
+          if (!btn) return;
+
+          const action = btn.dataset.action;
+
+          if (action === 'delete') {
+              if (currentHoverFeature && currentHoverFeature.id) {
+                  deleteFeature(currentHoverFeature.id);
+                  currentHoverFeature = null;
+                  redraw();
+              }
+          }
+
+          closeMenu();
+      });
+
+      circleMenu.addEventListener("click", (event) => {
+          const btn = event.target.closest("[data-action]");
+          if (!btn) return;
+
+          const action = btn.dataset.action;
+
+          if (action === 'delete') {
+              if (currentHoverFeature && currentHoverFeature.id) {
+                  deleteFeature(currentHoverFeature.id);
+                  currentHoverFeature = null;
+                  redraw();
+              }
+          }
+
+          closeMenu();
+      });
+
+      featureMenu.addEventListener("click", (e) => {
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+
+          const action = btn.dataset.action;
+
+          const screenPt = getScreenCoords(activeEvent);
+          const pos = screenToWorld(screenPt);
+
+          if (action === 'heading') {
+              currentDraftFeature = {
+                  type: 'heading',
+                  latLon: worldToLatLon(pos),
+                  distance: 0,
+                  angle: 0,
+              };
+
+              redraw();
+          }
+          else if (action === 'circle') {
+              currentDraftFeature = {
+                  type: 'circle',
+                  latLon: worldToLatLon(pos),
+                  radius: 0
+              };
+
+              redraw();
+          }
+
+          closeMenu();
+      });
+
+      let isPanning = false;
+      let panStartScreen = null;
+      let panStartOffset = null;
+
+      function openMenu(newMenu, e, feature) {
+          menu = newMenu;
+
+          const x = e.clientX;
+          const y = e.clientY;
+          const el = e.target;
+
+          activeEvent = e;
+          activeTarget = el;
+          menu.classList.add("is-open");
+
+          const rect = menu.getBoundingClientRect();
+          const pad = 8;
+          const clampedX = Math.min(x, window.innerWidth - rect.width - pad);
+          const clampedY = Math.min(y, window.innerHeight - rect.height - pad);
+
+          menu.style.left = `${Math.max(pad, clampedX)}px`;
+          menu.style.top = `${Math.max(pad, clampedY)}px`;
+
+          if (feature) {
+              menuData.id = feature.id;
+
+              if (feature.type == 'heading') {
+                  if (feature.latLon) {
+                      const startLatInput = document.getElementById("startLatInput");
+                      const startLonInput = document.getElementById("startLonInput");
+
+                      startLatInput.value = formatLat(feature.latLon.lat);
+                      startLonInput.value = formatLon(feature.latLon.lon);
+                  }
+
+                  if (feature.angle) {
+                      const angleInput = document.getElementById("angleInput");
+                      angleInput.value = feature.angle.toFixed(1)
+                  }
+
+                  if (feature.distance) {
+                      const distanceInput = document.getElementById("distanceInput");
+                      distanceInput.value = feature.distance.toFixed(1);
+                  }
+              }
+              else if (feature.type == 'circle') {
+                  if (feature.latLon) {
+                      const startLatInput = document.getElementById("circleLatInput");
+                      const startLonInput = document.getElementById("circleLonInput");
+
+                      startLatInput.value = formatLat(feature.latLon.lat);
+                      startLonInput.value = formatLon(feature.latLon.lon);
+                  }
+
+                  if (feature.radius) {
+                      const radiusInput = document.getElementById("radiusInput");
+                      radiusInput.value = feature.radius.toFixed(1);
+                  }
+              }
+          }
+
+          menu.querySelector('[role="menuitem"]')?.focus();
+      }
+
+      function closeMenu() {
+          if (menu) {
+              menu.classList.remove("is-open");
+              menu = null;
+              activeEvent = null;
+              activeTarget = null;
+          }
+      }
+
+      function getPinchMetrics(pointers) {
+          const [a, b] = [...pointers.values()];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          return {
+              dist: Math.hypot(dx, dy),
+              mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+          };
+      }
+
+      if (isPhone()) {
+          (function showMobileErrors() {
+              const box = document.createElement('pre');
+              box.style.cssText =
+                  'position:fixed;left:0;right:0;bottom:0;max-height:40vh;overflow:auto;' +
+                  'margin:0;padding:8px;background:rgba(0,0,0,.88);color:#ff6b6b;' +
+                  'font:12px/1.4 monospace;z-index:999999;pointer-events:none;';
+              document.body.appendChild(box);
+
+              const logError = (msg) => {
+                  box.textContent += `${msg}\n`;
+              };
+
+              window.addEventListener('error', (e) => {
+                  logError(`Error: ${e.message} (${e.filename}:${e.lineno})`);
+              });
+
+              window.addEventListener('unhandledrejection', (e) => {
+                  logError(`Promise: ${e.reason?.message || e.reason}`);
+              });
+          })();
+
+          const pointers = new Map();
+          let prevPinchDist = null;
+          let prevMid = null;
+
+          function onPointerDown(e) {
+              if (e.pointerType !== 'touch') return;
+              canvas.setPointerCapture(e.pointerId);
+              pointers.set(e.pointerId, getScreenCoords(e));
+
+              if (pointers.size === 2) {
+                  const { dist, mid } = getPinchMetrics(pointers);
+                  prevPinchDist = dist;
+                  prevMid = mid;
+              }
+          }
+
+          function onPointerMove(e) {
+              if (e.pointerType !== 'touch' || !pointers.has(e.pointerId)) return;
+              const prev = pointers.get(e.pointerId);
+              pointers.set(e.pointerId, getScreenCoords(e));
+
+              if (pointers.size === 1) {
+                  const screenPt = getScreenCoords(e);
+
+                  if (!isPanning) {
+                      isPanning = true;
+
+                      panStartScreen = screenPt;
+                      panStartOffset = { x: view.offsetX, y: view.offsetY };
+                  }
+
+                  if (isPanning && panStartScreen && panStartOffset) {
+                      view.offsetX = panStartOffset.x + (screenPt.x - panStartScreen.x);
+                      view.offsetY = panStartOffset.y + (screenPt.y - panStartScreen.y);
+                      redraw();
+                  }
+              } else if (pointers.size === 2) {
+                  const { dist, mid } = getPinchMetrics(pointers);
+                  if (prevPinchDist > 0 && prevMid) {
+                      const screenPt = getScreenCoords(e);
+                      zoomAt(screenPt, (dist / prevPinchDist));
+                  }
+                  prevPinchDist = dist;
+                  prevMid = mid;
+                  redraw();
+              }
+          }
+
+          function releasePointer(e) {
+              if (e.pointerType !== 'touch') return;
+              pointers.delete(e.pointerId);
+              if (pointers.size < 2) {
+                  prevPinchDist = null;
+                  prevMid = null;
+              }
+
+              isPanning = false;
+          }
+
+          canvas.addEventListener('pointerdown', onPointerDown);
+          canvas.addEventListener('pointermove', onPointerMove);
+          canvas.addEventListener('pointerup', releasePointer);
+          canvas.addEventListener('pointercancel', releasePointer);
+      }
+      else {
+          canvas.addEventListener('pointerdown', (e) => {
+              if (e.button == BUTTON_LEFT) {
+                  if (currentDraftFeature) {
+                  }
+                  else if (menu && menu.classList.contains("is-open") && !menu.contains(event.target)) {
+                      return;
+                  }
+                  else {
+                      isPanning = false;
+
+                      const screenPt = getScreenCoords(e);
+                      panStartScreen = screenPt;
+                      panStartOffset = { x: view.offsetX, y: view.offsetY };
+                  }
+              }
+              else if (e.button == BUTTON_MIDDLE) {
+                  startPanning(e);
+              }
+              else if (e.button == BUTTON_RIGHT) {
+                  if (currentDraftFeature) {
+                      currentDraftFeature = null;
+                      redraw();
+                  }
+                  else if (currentHoverFeature) {
+                      if (currentHoverFeature.type === 'heading') {
+                          openMenu(headingMenu, e, currentHoverFeature);
+                      }
+                      else if (currentHoverFeature.type === 'circle') {
+                          openMenu(circleMenu, e, currentHoverFeature);
+                      }
+                  }
+                  else {
+                      openMenu(featureMenu, e, { });
+                  }
+              }
+          });
+
+          canvas.addEventListener('pointermove', (e) => {
+              const screenPt = getScreenCoords(e);
+              const pos = screenToWorld(screenPt);
+              const latLon = worldToLatLon(pos);
+
+              let redrawNeeded = false;
+
+              coords.textContent = `${formatLatLon(latLon)}`;
+
+              if (panStartScreen && panStartOffset) {
+                  if (!isPanning) {
+                      const dist = Math.hypot(e.clientX - panStartScreen.x, e.clientY - panStartScreen.y);
+
+                      if (dist > 4) {
+                          isPanning = true;
+                          canvas.setPointerCapture(e.pointerId);
+                          canvas.style.cursor = 'grabbing';
+                      }
+                  }
+
+                  if (isPanning) {
+                      view.offsetX = panStartOffset.x + (screenPt.x - panStartScreen.x);
+                      view.offsetY = panStartOffset.y + (screenPt.y - panStartScreen.y);
+                      redraw();
+                      return;
+                  }
+              }
+
+              if (isPanning && panStartScreen && panStartOffset) {
+                  view.offsetX = panStartOffset.x + (screenPt.x - panStartScreen.x);
+                  view.offsetY = panStartOffset.y + (screenPt.y - panStartScreen.y);
+                  redraw();
+                  return;
+              }
+
+              if (currentDraftFeature) {
+                  if (currentDraftFeature.type === 'heading') {
+                      const startPos = latLonToWorld(currentDraftFeature.latLon);
+
+                      currentDraftFeature.angle = quantize(getLineAngle(startPos, pos), 0.1);
+                      currentDraftFeature.distance = quantize(distanceToNm(calculateDistance(startPos, pos)), 0.1);
+
+                      if (state.features) {
+                          for (const feature of Object.values(state.features)) {
+                              if (feature.type === 'circle') {
+                                  const point = latLonToWorld(currentDraftFeature.latLon);
+                                  const center = latLonToWorld(feature.latLon);
+                                  const radius = nmToDistance(feature.radius);
+                                  const tangents = getTangentPointsFromPoint(point, center, radius);
+
+                                  if (tangents.length == 0) {
+                                      continue;
+                                  }
+
+                                  for (const tangent of tangents) {
+                                      const angle = getAngleFromTop(tangent.x - point.x, tangent.y - point.y);
+
+                                      if (Math.abs(angle - currentDraftFeature.angle) < 2) {
+                                          currentDraftFeature.angle = angle;
+                                          break;
+                                      }
+                                  }
+                              }
+                          }
+                      }
+
+                  }
+                  else if (currentDraftFeature.type === 'circle') {
+                      const startPos = latLonToWorld(currentDraftFeature.latLon);
+
+                      currentDraftFeature.radius = distanceToNm(calculateDistance(startPos, pos));
+                  }
+
+                  redrawNeeded = true;
+              }
+
+              let wasCurrentHoverFeature = currentHoverFeature != null;
+              currentHoverFeature = null;
+
+              if (state.features) {
+                  for (const feature of Object.values(state.features)) {
+                      if (!feature) continue;
+
+                      if (feature.type === 'heading') {
+                          const startPos = latLonToWorld(feature.latLon);
+                          const distance = nmToDistance(feature.distance);
+
+                          if (isOverDot(pos, startPos) || isOverLine(pos, startPos, calculateEndPosAtAngle(startPos, distance, feature.angle))) {
+                              currentHoverFeature = feature;
+                              //currentHoverFeature.pos = pos;
+                              redrawNeeded = true;
+                          }
+                      }
+                      else if (feature.type === 'circle') {
+                          const startPos = latLonToWorld(feature.latLon);
+
+                          if (isOverDot(pos, startPos) || isOverCircle(pos, startPos, nmToDistance(feature.radius))) {
+                              currentHoverFeature = feature;
+                              redrawNeeded = true;
+                          }
+                      }
+                  }
+              }
+
+              if ((wasCurrentHoverFeature && !currentHoverFeature) || (!wasCurrentHoverFeature && currentHoverFeature)) {
+                  redrawNeeded = true;
+              }
+
+              if (redrawNeeded) {
+                  redraw();
+              }
+          });
+
+          canvas.addEventListener('pointerup', (e) => {
+              if (e.button == BUTTON_LEFT) {
+                  const wasPanning = isPanning;
+                  stopPanning(e);
+                  if (wasPanning) {
+                      return;
+                  }
+                  else if (menu && menu.classList.contains("is-open") && !menu.contains(event.target)) {
+                      closeMenu();
+                      return;
+                  }
+
+                  if (currentDraftFeature) {
+                      addFeature(currentDraftFeature);
+
+                      currentDraftFeature = null;
+                  }
+                  else {
+                      const screenPt = getScreenCoords(e);
+                      const pos = screenToWorld(screenPt);
+
+                      currentDraftFeature = {
+                          type: 'heading',
+                          latLon: worldToLatLon(pos),
+                          distance: 0
+                      };
+                  }
+
+                  redraw();
+              } else if (e.button == BUTTON_MIDDLE) {
+                  if (isPanning) {
+                      stopPanning(e);
+                  }
+              }
+          });
+
+          document.addEventListener("keydown", (event) => {
+              const isInput = event.target.matches("input, textarea, select");
+
+              if (event.key === "Escape") {
+                  closeMenu();
+              }
+
+              if (isInput && event.key === "Enter") {
+                  event.preventDefault();
+
+                  if (menuData.id) {
+                      if (state.features) {
+                          const feature = state.features[menuData.id];
+
+                          if (feature) {
+                              if (feature.type == 'heading') {
+                                  const startLatInput = document.getElementById("startLatInput");
+                                  const startLonInput = document.getElementById("startLonInput");
+
+                                  updateFeature(feature, {
+                                      latLon: {lat: ddmToDecimal(startLatInput.value), lon: ddmToDecimal(startLonInput.value)},
+                                      angle: toFiniteNumber(document.getElementById("angleInput").value),
+                                      distance: toFiniteNumber(document.getElementById("distanceInput").value),
+                                  });
+                              }
+                              else if (feature.type == 'circle') {
+                                  const startLatInput = document.getElementById("circleLatInput");
+                                  const startLonInput = document.getElementById("circleLonInput");
+
+                                  updateFeature(feature, {
+                                      latLon: {lat: ddmToDecimal(startLatInput.value), lon: ddmToDecimal(startLonInput.value)},
+                                      radius: toFiniteNumber(document.getElementById("radiusInput").value),
+                                  });
+                              }
+                          }
+                      }
+                  }
+
+                  closeMenu();
+              }
+          });
+      }
+
+      function startPanning(e) {
+          isPanning = true;
+
+          const screenPt = getScreenCoords(e);
+          panStartScreen = screenPt;
+          panStartOffset = { x: view.offsetX, y: view.offsetY };
+
+          canvas.setPointerCapture(e.pointerId);
+          canvas.style.cursor = 'grabbing';
+      }
+
+      function stopPanning(e) {
+          isPanning = false;
+
+          panStartScreen = null;
+          panStartOffset = null;
+
+          if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+          canvas.style.cursor = 'default';
+      }
+
+      canvas.addEventListener('wheel', (e) => {
+          e.preventDefault();
+          const screenPt = getScreenCoords(e);
+          zoomAt(screenPt, e.deltaY < 0 ? 1.12 : 1 / 1.12);
+      }, { passive: false });
+
+      function getScreenCoords(e) {
+          const rect = canvas.getBoundingClientRect();
+          return {
+              x: (e.clientX - rect.left) * (canvas.width / rect.width),
+              y: (e.clientY - rect.top) * (canvas.height / rect.height),
+          };
+      }
+
+      function resizeCanvas() {
+          canvas.width = canvasWrap.clientWidth;
+          canvas.height = canvasWrap.clientHeight;
+          redraw();
+      }
+
+      function screenToWorld(pt) {
+          return {
+              x: Math.round((pt.x - view.offsetX) / view.scale),
+              y: Math.round((pt.y - view.offsetY) / view.scale),
+          };
+      }
+
+      function worldToScreen(pt) {
+          return {
+              x: pt.x * view.scale + view.offsetX,
+              y: pt.y * view.scale + view.offsetY,
+          };
+      }
+
+      function worldToLatLon(pt) {
+          const r = getMapRect();
+          const nx = (pt.x - r.x) / r.w;
+          const ny = (pt.y - r.y) / r.h;
+          return {
+              lat: quantize(MAP_BOUNDS.north + ny * (MAP_BOUNDS.south - MAP_BOUNDS.north), 0.0001),
+              lon: quantize(MAP_BOUNDS.west + nx * (MAP_BOUNDS.east - MAP_BOUNDS.west), 0.0001),
+          };
+      }
+
+      function latLonToWorld(ll) {
+          const lat = ll.lat;
+          const lon = ll.lon;
+          const r = getMapRect();
+          const nx = (lon - MAP_BOUNDS.west) / (MAP_BOUNDS.east - MAP_BOUNDS.west);
+          const ny = (lat - MAP_BOUNDS.north) / (MAP_BOUNDS.south - MAP_BOUNDS.north);
+          return {
+              x: Math.round(r.x + nx * r.w),
+              y: Math.round(r.y + ny * r.h),
+          };
+      }
+
+      function zoomAt(screenPt, factor) {
+          const worldBefore = screenToWorld(screenPt);
+          const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, view.scale * factor));
+          view.offsetX = screenPt.x - worldBefore.x * nextScale;
+          view.offsetY = screenPt.y - worldBefore.y * nextScale;
+          view.scale = nextScale;
+          redraw();
+      }
+
+    const ARC_RADIUS = 28;
+    const TOP_ANGLE = -Math.PI / 2;
+
+    const EARTH_RADIUS_NM = 3440.065;
+
+    function drawAngleFromTop(a, b, attrs) {
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      if (Math.hypot(dx, dy) < 8) return;
+
+      const cwRad = (((Math.atan2(dx, -dy)) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      const deg = getAngleFromTop(dx, dy);
+
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#9ca3af';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(a.x, a.y - (ARC_RADIUS + 18));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = attrs.draft ? '#059669' : '#dc2626';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, ARC_RADIUS, TOP_ANGLE, endAngle, false);
+      ctx.stroke();
+
+      const mid = TOP_ANGLE + cwRad / 2;
+      ctx.font = '12px sans-serif';
+      ctx.fillStyle = attrs.draft ? '#065f46' : '#b91c1c';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${deg.toFixed(1)}°`, a.x + Math.cos(mid) * (ARC_RADIUS + 16), a.y + Math.sin(mid) * (ARC_RADIUS + 16));
+      ctx.restore();
+    }
+
+      function nmToDistance(nm) {
+          const r = getMapRect();
+          const ny = (MAP_BOUNDS.north - MAP_BOUNDS.south) * 60 / r.h;
+
+          return nm / ny;
+      }
+
+      function distanceToNm(distance) {
+          const r = getMapRect();
+          const ny = (MAP_BOUNDS.north - MAP_BOUNDS.south) * 60 / r.h;
+
+          return ny * distance;
+      }
+
+    function distanceNM(a, b) {
+      const p1 = worldToLatLon(a);
+      const p2 = worldToLatLon(b);
+      const dLat = toRad(p2.lat - p1.lat);
+      const dLon = toRad(p2.lon - p1.lon);
+      const lat1 = toRad(p1.lat);
+      const lat2 = toRad(p2.lat);
+
+      const h =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+      return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(h)));
+    }
+
+      function drawRoundedRectPath(ctx, x, y, width, height, radius) {
+          const r = Math.min(radius, width / 2, height / 2);
+          ctx.beginPath();
+          ctx.moveTo(x + r, y);
+          ctx.arcTo(x + width, y, x + width, y + height, r);
+          ctx.arcTo(x + width, y + height, x, y + height, r);
+          ctx.arcTo(x, y + height, x, y, r);
+          ctx.arcTo(x, y, x + width, y, r);
+          ctx.closePath();
+      }
+
+      function drawCrossingMarkers(hits) {
+          ctx.save();
+          const radius = 2;
+          ctx.lineWidth = 3;
+          ctx.fillStyle = "#000";
+
+          for (const pt of hits) {
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.closePath();
+
+              const latLon = worldToLatLon(pt);
+              let text = formatLat(latLon.lat) + "\n" + formatLon(latLon.lon);
+
+              drawTextWithBackground(ctx, text, pt.x, pt.y, {
+                  align: "left",
+                  baseline: "top",
+              });
+
+          }
+          ctx.restore();
+      }
+
+      function drawTextWithBackground(ctx, text, x, y, {
+              lineHeight = 10,
+              paddingX = 10,
+              paddingY = 6,
+              radius = 8,
+              bgColor = "rgba(15, 23, 42, 0.6)",
+              borderColor = "rgba(255, 255, 255, 0.16)",
+              textColor = "#f8fafc",
+              align = "center",
+              baseline = "middle",
+              quadrant = 1
+          } = {}
+      ) {
+          ctx.save();
+
+          ctx.font = `600 8px system-ui, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+
+          const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+          const maxLineWidth = Math.max(
+              ...lines.map((line) => ctx.measureText(line).width),
+              0
+          );
+          const textHeight = (lines.length - 1) * lineHeight + lineHeight * 0.8;
+
+          const boxWidth = maxLineWidth + paddingX * 2;
+          const boxHeight = textHeight + paddingY * 2;
+
+          let boxX = x - boxWidth / 2;
+          if (align === "left") boxX = x;
+          else if (align === "right") boxX = x - boxWidth;
+
+          let boxY = y - boxHeight / 2;
+          if (baseline === "top") boxY = y;
+          else if (baseline === "bottom") boxY = y - boxHeight;
+
+          if (quadrant == 4) {
+              boxX -= boxWidth;
+          }
+
+          drawRoundedRectPath(ctx, boxX, boxY, boxWidth, boxHeight, radius);
+          ctx.fillStyle = bgColor;
+          ctx.fill();
+
+          if (borderColor) {
+              ctx.strokeStyle = borderColor;
+              ctx.lineWidth = 1;
+              ctx.stroke();
+          }
+
+          const centerX = boxX + boxWidth / 2;
+          const textBlockHeight = (lines.length - 1) * lineHeight;
+          const firstLineY = boxY + boxHeight / 2 - textBlockHeight / 2;
+
+          ctx.fillStyle = textColor;
+          lines.forEach((line, i) => {
+              ctx.fillText(line, centerX, firstLineY + i * lineHeight);
+          });
+
+          ctx.restore();
+      }
+
+
+      function drawDot(pos, attrs) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, DOT_RADIUS / view.scale, 0, Math.PI * 2);
+          ctx.fillStyle = attrs.draft ? 'red' : attrs.hover ? 'green' : '#111827';
+          ctx.fill();
+          ctx.closePath();
+          ctx.restore();
+      }
+
+      function drawDotText(a, text, attrs) {
+          ctx.save();
+          ctx.font = '12px sans-serif';
+          ctx.fillStyle = '#065f46';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(text, a.x, a.y);
+          ctx.restore();
+      }
+
+      function drawLineText(a, b, text, attrs) {
+          ctx.font = '12px sans-serif';
+          ctx.fillStyle = '#065f46';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(text, (a.x + b.x) / 2, (a.y + b.y) / 2 - 6);
+      }
+
+      function drawLine(a, b, attrs) {
+          ctx.save();
+
+          if (attrs.draft) {
+              ctx.setLineDash([6, 4]);
+          }
+          ctx.strokeStyle = '#059669';
+          ctx.lineWidth = attrs.hover ? 4 : 2.5;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+
+          //const dx = b.x - a.x;
+          //const dy = b.y - a.y;
+          //const angle = Math.atan2(dy, dx);
+          //const length = Math.hypot(dx, dy);
+
+          //const arrowAngle = Math.PI / 6;
+          //const arrowLength = 14;
+
+          //ctx.fillStyle = '#000';
+          //ctx.beginPath();
+          //ctx.moveTo(b, b);
+          //ctx.lineTo(
+          //    b.x - arrowLength * Math.cos(angle - arrowAngle),
+          //    b.y - arrowLength * Math.sin(angle - arrowAngle)
+          //);
+          //ctx.lineTo(
+          //    b.x - arrowLength * Math.cos(angle + arrowAngle),
+          //    b.y - arrowLength * Math.sin(angle + arrowAngle)
+          //);
+          //ctx.fill();
+
+          ctx.closePath();
+
+          ctx.restore();
+      }
+
+      function drawCircle(pos, radius, attrs) {
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+
+          ctx.strokeStyle = '#059669';
+          ctx.lineWidth = attrs.hover ? 4 : 2;
+          ctx.stroke();
+      }
+
+      function drawHeadingFeature(feature, attrs) {
+          const distance = nmToDistance(feature.distance);
+          const startPos = latLonToWorld(feature.latLon);
+          const endPos = calculateEndPosAtAngle(startPos, distance, feature.angle);
+
+          drawDot(startPos, attrs);
+
+          let text = formatLat(feature.latLon.lat) + "\n" + formatLon(feature.latLon.lon);
+          text += "\n" + formatAngle(feature.angle);
+          text += "\n" + formatDistance(feature.distance);
+
+          drawTextWithBackground(ctx, text, startPos.x, startPos.y, {
+              align: "left",
+              baseline: "top",
+              quadrant: getQuadrant(feature.angle),
+          });
+
+          drawLine(startPos, endPos, attrs);
+
+          //const text = `${feature.distance.toFixed(2)} NM`;
+          //drawTextWithBackground(ctx, text, endPos.x, endPos.y, {
+          //    align: "left",
+          //    baseline: "top",
+          //});
+
+          //drawAngleFromTop(startPos, endPos, attrs);
+      }
+
+      function drawCircleFeature(feature, attrs) {
+          const radius = nmToDistance(feature.radius);
+          const startPos = latLonToWorld(feature.latLon);
+
+          drawDot(startPos, attrs);
+
+          let text = formatLat(feature.latLon.lat) + "\n" + formatLon(feature.latLon.lon);
+          text += "\n" + formatDistance(feature.radius);
+
+          drawTextWithBackground(ctx, text, startPos.x, startPos.y, {
+              align: "left",
+              baseline: "top",
+          });
+
+          //const endPos = {x: startPos.x, y: startPos.y - radius};
+          //drawLine(startPos, endPos, attrs);
+
+          //const text = `${feature.radius.toFixed(2)} NM`;
+          //drawDotText(startPos, text, attrs);
+
+          drawCircle(startPos, radius, attrs);
+      }
+
+      function updateFeature(feature, attrs) {
+          Object.assign(feature, attrs);
+
+          solveCrossings();
+
+          replaceState(packState(state));
+
+          redraw();
+      }
+
+      function addFeature(feature) {
+          if (!state.features) state.features = {};
+
+          const featureId = Object.keys(state.features)
+              .map(Number)
+              .filter(Number.isFinite)
+              .reduce((best, n) => (best === null || n > best ? n : best), null);
+
+          let id = featureId + 1;
+
+          state.features[id] = {
+              id: id,
+              ...feature
+          };
+
+          solveCrossings();
+
+          replaceState(packState(state));
+      }
+
+      function deleteFeature(id) {
+          if (state.features) {
+              delete state.features[id];
+          }
+
+          solveCrossings();
+
+          replaceState(packState(state));
+      }
+
+      function solveCrossings() {
+          crossings.length = 0;
+
+          if (state.features) {
+              const segments = [];
+              const circles = [];
+              for (const feature of Object.values(state.features)) {
+                  if (feature.type === 'heading') {
+                      const startPos = latLonToWorld(feature.latLon);
+                      const endPos = calculateEndPosAtAngle(startPos, nmToDistance(feature.distance), feature.angle);
+
+                      segments.push({
+                          a: startPos,
+                          b: endPos,
+                      });
+                  }
+                  else if (feature.type === 'circle') {
+                      const startPos = latLonToWorld(feature.latLon);
+                      const radius = nmToDistance(feature.radius);
+
+                      circles.push({
+                          center: startPos,
+                          radius: radius,
+                      });
+                  }
+              }
+
+              if (segments.length > 0) {
+                  crossings.push(...findAllCrossings(segments));
+
+                  for (let i = 0; i < circles.length; i++) {
+                      for (let j = 0; j < segments.length; j++) {
+                          crossings.push(...getCircleSegmentIntersection(segments[j].a, segments[j].b, circles[i].center, circles[i].radius));
+                      }
+                  }
+              }
+          }
+      }
+
+      function redraw() {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          ctx.setTransform(view.scale, 0, 0, view.scale, view.offsetX, view.offsetY);
+          drawBackground();
+
+          //const DOT_RADIUS = 6;
+          //for (const place of places) {
+          //    let dot = latLonToWorld({lat: place.lat, lon: place.lon});
+          //    ctx.beginPath();
+          //    ctx.arc(dot.x, dot.y, DOT_RADIUS / view.scale, 0, Math.PI * 2);
+          //    ctx.fillStyle = '#111827';
+          //    ctx.fill();
+
+          //    //if (place.name) {
+          //    //    ctx.font = '12px sans-serif';
+          //    //    ctx.fillStyle = '#000';
+          //    //    ctx.textAlign = 'left';
+          //    //    ctx.textBaseline = 'bottom';
+          //    //    ctx.fillText(place.name, dot.x, dot.y);
+          //    //}
+          //}
+
+          if (state.features) {
+              for (const feature of Object.values(state.features)) {
+                  if (!feature) continue;
+                  const isHover = currentHoverFeature && currentHoverFeature.id === feature.id;
+
+                  if (feature.type === 'heading') {
+                      drawHeadingFeature(feature, {hover: isHover});
+                  }
+                  else if (feature.type === 'circle') {
+                      drawCircleFeature(feature, {hover: isHover});
+                  }
+              }
+          }
+
+          if (currentDraftFeature) {
+              if (currentDraftFeature.type === 'heading') {
+                  drawHeadingFeature(currentDraftFeature, {draft: true});
+              }
+              else if (currentDraftFeature.type === 'circle') {
+                  drawCircleFeature(currentDraftFeature, {draft: true});
+              }
+          }
+
+          if (currentHoverFeature) {
+              if (currentHoverFeature.type === 'heading') {
+                  //const cursorPos = currentHoverFeature.pos;
+
+                  //const linePos = projectToSegment(cursorPos, currentHoverFeature.startPos, currentHoverFeature.endPos);
+
+                  //if (linePos) {
+                  //    drawDot(linePos, {});
+
+                  //    const distance = calculateDistance(currentHoverFeature.startPos, cursorPos);
+
+                  //    const r = getMapRect();
+                  //    const ny = distance / r.h;
+                  //    const distanceNM = ny * (MAP_BOUNDS.south - MAP_BOUNDS.north);
+
+                  //    const text = `${distanceNM.toFixed(2)} NM 123`;
+
+                  //    drawDotText(linePos, text);
+                  //}
+              }
+          }
+
+          if (crossings && crossings.length > 0) {
+              drawCrossingMarkers(crossings);
+          }
+
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+
+      resizeCanvas();
+  </script>
+</body>
+</html>

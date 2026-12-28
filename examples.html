@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <title>Interactive Navigation Map Tool</title>
+    </head>
+    <body>
+        <h1 data-i18n="title-examples"></h1>
+        <h2>PER</h2>
+        <ul>
+            <li><a data-i18n="example-two-bearings" data-example="hello" href=""></a></li>
+        </ul>
+        <h2>PY</h2>
+        <script type="module">
+              import applyTranslations from "./i18n.js";
+              import {buildHash} from "./state.js";
+              import {packState} from "./pack.js";
+              import {ddmToDecimal} from "./format.js";
+
+              applyTranslations();
+
+              const EXAMPLES = {
+                  hello: {
+                      features: {
+                          "1": {
+                            type: 'heading',
+                            latLon: {
+                                lat: ddmToDecimal("36° 11.0'N"),
+                                lon: ddmToDecimal("006° 02.0'W"),
+                            },
+                            angle: 160,
+                            distance: 20
+                          },
+                          "2": {
+                            type: 'heading',
+                            latLon: {
+                                lat: ddmToDecimal("36° 11.2'N"),
+                                lon: ddmToDecimal("005° 52.2'W"),
+                            },
+                            angle: 220,
+                            distance: 20
+                          },
+                      }
+                  }
+              };
+
+              document.querySelectorAll("[data-example]").forEach((el) => {
+                const key = el.dataset.example;
+
+                const state = EXAMPLES[key];
+
+                el.href = './index.html' + buildHash(packState(state));
+              });
+
+        </script>
+    </body>
+</html>
